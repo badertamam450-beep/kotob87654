@@ -1,0 +1,6 @@
+{
+  "name": "كتاب الرزق",
+  "description": "كتاب آيات قرآنية في الأرزاق الربانية وتأملاتها النبوية ومفاتيح العمل والبركة للدكتور مالك عبدالرحمن الرميمة",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
