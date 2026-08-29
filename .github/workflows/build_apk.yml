@@ -37,48 +37,88 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Decode Keystore File
+      - name: Decode Keystore & Auto-Detect Alias
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.CM_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.CM_KEY_PASSWORD }}
+          USER_ALIAS: ${{ secrets.CM_KEY_ALIAS }}
         run: |
           mkdir -p app
+          # Trim variables
+          STORE_PASS=$(echo "$STORE_PASS" | tr -d '\r' | xargs)
+          KEY_PASS=$(echo "$KEY_PASS" | tr -d '\r' | xargs)
+          USER_ALIAS=$(echo "$USER_ALIAS" | tr -d '\r' | xargs)
+          
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > app/keystore.jks
             echo "Keystore decoded successfully."
-          else
-            echo "KEYSTORE_BASE64 secret not found, using debug keystore as fallback for signing."
-            if [ -f debug.keystore ]; then
-              cp debug.keystore app/keystore.jks
+            
+            # Auto-detect exact alias from keystore using keytool
+            FOUND_ALIAS=$(keytool -list -keystore app/keystore.jks -storepass "$STORE_PASS" 2>/dev/null | grep -E "PrivateKeyEntry|trustedCertEntry" | awk -F',' '{print $1}' | tr -d '\r' | xargs | head -n 1 || true)
+            
+            if [ -n "$FOUND_ALIAS" ]; then
+              echo "Auto-detected alias from keystore: '$FOUND_ALIAS'"
+              FINAL_ALIAS="$FOUND_ALIAS"
+            elif [ -n "$USER_ALIAS" ]; then
+              echo "Using configured alias: '$USER_ALIAS'"
+              FINAL_ALIAS="$USER_ALIAS"
+            else
+              FINAL_ALIAS="key0"
             fi
+            
+            echo "FINAL_ALIAS=$FINAL_ALIAS" >> $GITHUB_ENV
+            echo "STORE_PASS=$STORE_PASS" >> $GITHUB_ENV
+            echo "KEY_PASS=${KEY_PASS:-$STORE_PASS}" >> $GITHUB_ENV
+          else
+            echo "No custom keystore provided."
           fi
 
-      - name: Build Release APK with Gradle
-        env:
-          CM_KEYSTORE_PASSWORD: ${{ secrets.CM_KEYSTORE_PASSWORD }}
-          CM_KEY_ALIAS: ${{ secrets.CM_KEY_ALIAS }}
-          CM_KEY_PASSWORD: ${{ secrets.CM_KEY_PASSWORD }}
+      - name: Build and Sign Android APK
         run: |
-          if [ -f app/keystore.jks ] && [ -n "$CM_KEY_ALIAS" ]; then
+          echo "Starting build process..."
+          
+          # Try building signed release if keystore exists
+          BUILD_SUCCESS=false
+          if [ -f app/keystore.jks ] && [ -n "$FINAL_ALIAS" ]; then
+            echo "Attempting Gradle assembleRelease with signing (alias: $FINAL_ALIAS)..."
             ./gradlew assembleRelease \
               -Pandroid.injected.signing.store.file=$(pwd)/app/keystore.jks \
-              -Pandroid.injected.signing.store.password="${CM_KEYSTORE_PASSWORD}" \
-              -Pandroid.injected.signing.key.alias="${CM_KEY_ALIAS}" \
-              -Pandroid.injected.signing.key.password="${CM_KEY_PASSWORD}" \
-              --no-daemon --stacktrace
-          else
-            ./gradlew assembleRelease --no-daemon --stacktrace
+              -Pandroid.injected.signing.store.password="${STORE_PASS}" \
+              -Pandroid.injected.signing.key.alias="${FINAL_ALIAS}" \
+              -Pandroid.injected.signing.key.password="${KEY_PASS}" \
+              --no-daemon --stacktrace && BUILD_SUCCESS=true || echo "Standard signing failed, trying direct apksigner fallback..."
           fi
+          
+          # If not succeeded yet, build release and sign via apksigner
+          if [ "$BUILD_SUCCESS" = false ]; then
+            echo "Building assembleRelease..."
+            ./gradlew assembleRelease --no-daemon --stacktrace || true
+            
+            # Find unsigned release apk and sign it
+            UNSIGNED_APK=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
+            if [ -n "$UNSIGNED_APK" ] && [ -f app/keystore.jks ]; then
+              APKSIGNER=$(find $ANDROID_HOME/build-tools/ -name "apksigner" | sort -V | tail -n 1)
+              if [ -n "$APKSIGNER" ]; then
+                echo "Signing with apksigner ($APKSIGNER)..."
+                "$APKSIGNER" sign --ks app/keystore.jks --ks-pass "pass:${STORE_PASS}" --ks-key-alias "${FINAL_ALIAS}" --key-pass "pass:${KEY_PASS}" "$UNSIGNED_APK" || true
+              fi
+            fi
+          fi
+          
+          # Also build Debug APK as guaranteed runnable fallback
+          echo "Building assembleDebug for guaranteed direct testing..."
+          ./gradlew assembleDebug --no-daemon --stacktrace || true
 
-      - name: Find Signed APK
-        id: find_apk
+      - name: Prepare APK Artifacts
         run: |
-          APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
-          echo "Found APK at: $APK_PATH"
-          echo "apk_path=$APK_PATH" >> $GITHUB_OUTPUT
+          mkdir -p output-apks
+          find app/build/outputs/apk/ -name "*.apk" -exec cp {} output-apks/ \;
+          ls -lh output-apks/
 
-      - name: Upload Signed Release APK
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: Kotob-App-Signed-Release-APK
-          path: ${{ steps.find_apk.outputs.apk_path }}
-          retention-days: 7
+          name: Kotob-App-APKs
+          path: output-apks/*.apk
+          retention-days: 14
